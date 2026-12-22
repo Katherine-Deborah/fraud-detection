@@ -1,3 +1,4 @@
+<!-- generated:start -->
 # Model Comparison — Session 5
 
 All 4 models were trained on a **chronological** train/val/test split
@@ -50,6 +51,26 @@ training (contamination is set from the training split's fraud rate, not
 learned) -- it's included as the unsupervised anomaly-detection baseline
 PROJECT.md calls for, not because it's expected to beat the 3 supervised
 models on this labeled dataset.
+
+<!-- generated:end -->
+
+## Running training scripts
+
+Everything between the `generated` markers above is rewritten by
+`training/compare_models.py`; text outside them (this section, the
+"What I'd try" list and its status notes) is preserved on regeneration.
+
+`mlflow==2.12.2` needs `protobuf<5` (`requirements.txt` pins
+`protobuf>=4.25,<5`). In a fresh venv, `pip install -r requirements.txt` is
+enough. If you run against a global Python that already has protobuf 6.x
+(import fails with `cannot import name 'service' from 'google.protobuf'`),
+without touching that environment:
+
+```bash
+pip install --target .protobuf4 protobuf==4.25.5
+PYTHONPATH=.protobuf4 python training/train_lstm.py
+PYTHONPATH=.protobuf4 python training/compare_models.py   # needs MLflow up
+```
 
 ## What I'd try with more time
 

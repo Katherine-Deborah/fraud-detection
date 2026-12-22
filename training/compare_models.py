@@ -91,6 +91,22 @@ def plot_comparison(df: pd.DataFrame, out_path: Path) -> None:
     plt.close(fig)
 
 
+DEFAULT_TAIL = """## What I'd try with more time
+
+- Hyperparameter search (currently single fixed configs per model) --
+  particularly Random Forest depth/leaf-size and the LSTM's hidden size /
+  sequence length, both chosen as reasonable defaults rather than tuned.
+- Train the LSTM on the full 5M-row dataset rather than the 10,000-account
+  (~1M row) subsample used here (a deliberate local-GPU scale tradeoff,
+  documented in `training/train_lstm.py`) -- likely via SageMaker in
+  Session 6, which is exactly the kind of workload a managed training job
+  is for.
+- An explicit padding mask for the LSTM's left-padded short sequences,
+  instead of relying on the network to learn to ignore normalized-zero
+  padding steps.
+"""
+
+
 def write_doc(df: pd.DataFrame, doc_path: Path, plot_path: Path) -> None:
     best_auc_pr = df.loc[df["auc_pr"].idxmax()]
     best_recall = df.loc[df["recall"].idxmax()]
@@ -108,7 +124,7 @@ def write_doc(df: pd.DataFrame, doc_path: Path, plot_path: Path) -> None:
     table = "\n".join(table_lines)
     relative_plot_path = plot_path.relative_to(doc_path.parent)
 
-    content = f"""# Model Comparison — Session 5
+    generated = f"""# Model Comparison — Session 5
 
 All 4 models were trained on a **chronological** train/val/test split
 (70/15/15 by timestamp span, not row count) of the synthetic transaction
@@ -155,22 +171,19 @@ training (contamination is set from the training split's fraud rate, not
 learned) -- it's included as the unsupervised anomaly-detection baseline
 PROJECT.md calls for, not because it's expected to beat the 3 supervised
 models on this labeled dataset.
-
-## What I'd try with more time
-
-- Hyperparameter search (currently single fixed configs per model) --
-  particularly Random Forest depth/leaf-size and the LSTM's hidden size /
-  sequence length, both chosen as reasonable defaults rather than tuned.
-- Train the LSTM on the full 5M-row dataset rather than the 10,000-account
-  (~1M row) subsample used here (a deliberate local-GPU scale tradeoff,
-  documented in `training/train_lstm.py`) -- likely via SageMaker in
-  Session 6, which is exactly the kind of workload a managed training job
-  is for.
-- An explicit padding mask for the LSTM's left-padded short sequences,
-  instead of relying on the network to learn to ignore normalized-zero
-  padding steps.
 """
-    doc_path.write_text(content, encoding="utf-8")
+    start, end = "<!-- generated:start -->", "<!-- generated:end -->"
+    block = f"{start}\n{generated.rstrip()}\n{end}"
+    if doc_path.exists():
+        old = doc_path.read_text(encoding="utf-8")
+        if start in old and end in old:
+            # Only the marked block is regenerated; hand-written text outside it survives.
+            head, rest = old.split(start, 1)
+            tail = rest.split(end, 1)[1]
+            doc_path.write_text(head + block + tail, encoding="utf-8")
+            return
+    # First run (or markers missing): write the default hand-editable tail.
+    doc_path.write_text(block + "\n\n" + DEFAULT_TAIL, encoding="utf-8")
 
 
 def main() -> None:
