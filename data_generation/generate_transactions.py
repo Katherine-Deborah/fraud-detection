@@ -275,6 +275,25 @@ def compute_engineered_features(df: pd.DataFrame, accounts: pd.DataFrame) -> pd.
     return df
 
 
+RAW_COLS = ["transaction_id", "account_id", "timestamp", "amount",
+            "merchant_category", "location", "device_id", "is_fraud"]
+
+
+def compute_features_with_history(batch: pd.DataFrame, history: pd.DataFrame,
+                                  accounts: pd.DataFrame) -> pd.DataFrame:
+    """Engineered features for `batch` rows, computed over history + batch so
+    history-dependent features (seq_num, cumulative distinct, is_new_*) reflect
+    each account's real prior transactions. Both frames need RAW_COLS plus
+    lat/lon. Batch rows win on transaction_id (a replayed batch is part of the
+    history); only batch rows are returned."""
+    accts = batch["account_id"].unique()
+    hist = history[history["account_id"].isin(accts) & (history["timestamp"] <= batch["timestamp"].max())]
+    combined = pd.concat([hist[RAW_COLS + ["lat", "lon"]], batch[RAW_COLS + ["lat", "lon"]]],
+                         ignore_index=True).drop_duplicates("transaction_id", keep="last")
+    out = compute_engineered_features(combined, accounts)
+    return out[out["transaction_id"].isin(batch["transaction_id"])].reset_index(drop=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--n-rows", type=int, default=5_000_000)

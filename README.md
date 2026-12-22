@@ -178,10 +178,10 @@ drifted (48.3%, not flagged). After replaying 5,000 transactions with
 
 ## Roadmap
 
-1. Fix a feature-engineering bug where history-dependent features are
-   computed from only the current batch instead of each account's full
-   history. This affects the online feature store's correctness, not just
-   the drift baseline.
+1. ~~Fix a feature-engineering bug where history-dependent features were
+   computed from only the current batch.~~ Done: the DAG now computes them
+   over each account's full history (see `docs/monitoring.md`). Features
+   materialized before the fix need a re-materialize.
 2. Close the serving-latency gap by reading Redis directly on the hot
    path instead of through Feast's client.
 3. Retrain the LSTM at full scale via SageMaker.
