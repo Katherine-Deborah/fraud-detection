@@ -138,15 +138,15 @@ not a meaningful metric.
 | Model | AUC-PR | Test recall | Test precision | Test F1 |
 |---|---|---|---|---|
 | Logistic Regression (baseline) | 0.312 | 78.6% | 7.9% | 0.144 |
-| **Random Forest (production)** | **0.655** | 86.3% | 9.2% | 0.167 |
+| Random Forest (production) | 0.655 | **86.3%** | **9.2%** | 0.167 |
 | Isolation Forest (unsupervised) | 0.050 | 52.0% | 4.3% | 0.080 |
-| LSTM (sequence-based) | 0.641 | **88.1%** | 9.3% | 0.168 |
+| LSTM (sequence-based, full 50k accounts) | **0.675** | 86.0% | 9.1% | 0.164 |
 
-Random Forest is in production for the highest AUC-PR. The LSTM has a
-slightly higher recall but was trained on a 10,000-account subsample; a
-full-scale retrain via SageMaker is on the roadmap. Neither model yet
-clears the 90% recall target at FPR ≤ 2% defined in `PROJECT.md`; closest
-is the LSTM at 88.1%.
+Random Forest is in production. After retraining on all 50,000 accounts
+(locally, on GPU), the LSTM now has the highest AUC-PR (0.675) but slightly
+lower recall (86.0% vs 86.3%) and has not been through the shadow/canary
+gates, so it was not promoted. Neither model clears the 90% recall target at
+FPR <= 2% defined in `PROJECT.md`.
 
 ### Serving latency
 
@@ -192,7 +192,8 @@ drifted (48.3%, not flagged). After replaying 5,000 transactions with
    (done) cut p99 to 64ms / 320ms / 770ms at 5 / 50 / 100 users; the
    remaining time is gateway + Triton on this Windows dev machine. Next:
    re-measure on Linux and profile the gateway.
-3. Retrain the LSTM at full scale via SageMaker.
+3. ~~Retrain the LSTM at full scale.~~ Done locally (see above); a SageMaker
+   run is still open.
 4. Hyperparameter search for Random Forest and the LSTM (currently fixed
    configs).
 5. Alert on drift detection instead of only logging it.

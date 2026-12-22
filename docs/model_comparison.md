@@ -22,7 +22,7 @@ scripts (`training/train_*.py`) for the per-model mechanism and rationale.
 | Logistic Regression | 0.3120 | 0.0790 | 0.7858 | 0.1435 | 0.7911 | 0.8168 | 6.8 | class_weight=balanced |
 | Random Forest | 0.6554 | 0.0924 | 0.8628 | 0.1669 | 0.8802 | 0.3728 | 614.6 | class_weight=balanced_subsample |
 | Isolation Forest | 0.0497 | 0.0434 | 0.5197 | 0.0801 | 0.5128 | -0.0621 | 27.5 | unsupervised, contamination set from train fraud rate |
-| LSTM | 0.6413 | 0.0927 | 0.8812 | 0.1678 | 0.8468 | 0.7664 | 35.7 | pos_weight=489.1 in BCEWithLogitsLoss |
+| LSTM | 0.6752 | 0.0907 | 0.8602 | 0.1641 | 0.8644 | 0.8239 | 207.2 | pos_weight=505.2 in BCEWithLogitsLoss |
 
 *(Numbers above are pulled live from MLflow by `training/compare_models.py`
 -- rerun it after retraining to refresh this table.)*
@@ -31,15 +31,15 @@ scripts (`training/train_*.py`) for the per-model mechanism and rationale.
 
 ## Recommendation
 
-**Random Forest** is the recommended production candidate: it has
-the highest AUC-PR (0.6554) of the 4 models, which
+**LSTM** is the recommended production candidate: it has
+the highest AUC-PR (0.6752) of the 4 models, which
 matters more than any single-threshold metric here since AUC-PR summarizes
 ranking quality across the full precision/recall tradeoff -- the threshold
 actually deployed can still be tuned independently at serving time (and
 will be, formally, in Session 7's staged rollout).
 
-LSTM achieves the highest recall at the FPR<=2% operating
-point (0.8812), which is the more relevant number if
+Random Forest achieves the highest recall at the FPR<=2% operating
+point (0.8628), which is the more relevant number if
 the deployment goal is "catch as much fraud as possible within a fixed
 false-positive budget" rather than overall ranking quality -- worth
 revisiting once real (non-synthetic) traffic and a real cost-of-a-false-
@@ -60,16 +60,13 @@ models on this labeled dataset.
   (~1M row) subsample used here (a deliberate local-GPU scale tradeoff,
   documented in `training/train_lstm.py`) -- likely via SageMaker in
   Session 6, which is exactly the kind of workload a managed training job
-  is for. **Status (2026-08-04): explicitly deferred, not dropped.**
-  Random Forest was trained via SageMaker and registered in Session 6
-  instead, chosen mainly for engineering-lift reasons (script-mode
-  `SKLearn` container vs. a custom PyTorch container + sequence-windowing
-  logic), not because it's unconditionally better -- RF wins on AUC-PR
-  (0.6554 vs 0.6413) but LSTM wins on test recall (88.1% vs 86.3%), the
-  more fraud-relevant number. Offered to launch the full-scale LSTM
-  SageMaker job in the same session; deferred at the user's request
-  ("it is okay for now"). Revisit before treating Random Forest as the
-  final production model choice.
+  is for. **Status (2026-12-21): done locally, not on SageMaker.** Retrained
+  on all 50,000 accounts (5.01M rows) on the local GTX 1650 Ti: 3 epochs,
+  207s, AUC-PR 0.6752 (vs 0.6413 at 10k accounts), recall 86.0% at FPR<=2%
+  (vs 88.1% at 10k). More data raised ranking quality but lowered recall at
+  the chosen threshold, so the LSTM now leads on AUC-PR and Random Forest
+  (86.3%) edges it on recall. The registry's production model is still
+  Random Forest: the LSTM has not been through the shadow/canary gates.
 - An explicit padding mask for the LSTM's left-padded short sequences,
   instead of relying on the network to learn to ignore normalized-zero
   padding steps.
