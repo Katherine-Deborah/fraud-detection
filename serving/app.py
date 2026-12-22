@@ -5,7 +5,8 @@
 
 Design decision (confirmed with the user before building this): `/predict`
 is **read-only** against the Feast/Redis online store. It calls
-`store.get_online_features()` to fetch the account's already-materialized
+Feast's Redis hash directly (`read_online_features`, same values as
+`store.get_online_features()`, which was ~1s p99 under concurrency) to fetch the account's already-materialized
 behavioral features (the 12 of the 15 engineered features that genuinely
 depend on transaction history -- see FEAST_FETCH_FEATURES below), and does
 **not** call `feature_store.online_features.OnlineFeatureEngine.compute()`,
@@ -56,9 +57,14 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import redis
 import requests
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
+from feast.infra.key_encoding_utils import serialize_entity_key
+from feast.infra.online_stores.redis import _mmh3
+from feast.protos.feast.types.EntityKey_pb2 import EntityKey as EntityKeyProto
+from feast.protos.feast.types.Value_pb2 import Value as ValueProto
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
     CollectorRegistry,
@@ -154,6 +160,30 @@ FEAST_FETCH_FEATURES = [
 ]
 
 
+FEATURE_VIEW = "account_transaction_features"
+# Feast's Redis layout (feast/infra/online_stores/redis.py): one hash per
+# entity at key = serialize_entity_key(account_id) + project name, with one
+# field per feature = mmh3("<feature_view>:<feature>") and the value a
+# serialized Value protobuf. Field names are fixed, so hash them once.
+REDIS_HASH_FIELDS = [_mmh3(f"{FEATURE_VIEW}:{f}") for f in FEAST_FETCH_FEATURES]
+
+
+def read_online_features(client: redis.Redis, project: str, key_version: int, account_id: str) -> dict[str, Any]:
+    """Same values as store.get_online_features() for FEAST_FETCH_FEATURES,
+    via one HMGET and no Feast client/registry on the hot path. Read-only.
+    A missing account (or feature) maps to None, like Feast."""
+    ek = EntityKeyProto(join_keys=["account_id"], entity_values=[ValueProto(string_val=account_id)])
+    key = serialize_entity_key(ek, entity_key_serialization_version=key_version) + project.encode()
+    out: dict[str, Any] = {}
+    for name, raw in zip(FEAST_FETCH_FEATURES, client.hmget(key, REDIS_HASH_FIELDS)):
+        v = ValueProto()
+        if raw:
+            v.ParseFromString(raw)
+        kind = v.WhichOneof("val")
+        out[name] = None if kind is None else getattr(v, kind)
+    return out
+
+
 def cold_start_features(amount: float) -> dict[str, float]:
     """Defaults for an account never materialized or streamed into Feast --
     mirrors OnlineFeatureEngine's own true-first-transaction defaults
@@ -210,6 +240,9 @@ class PredictResponse(BaseModel):
 class AppState:
     metadata: dict[str, Any]
     feature_store: Any
+    redis: redis.Redis
+    feast_project: str
+    feast_key_version: int
     triton_session: requests.Session
 
 
@@ -226,7 +259,16 @@ async def lifespan(app: FastAPI):
     import json
 
     state.metadata = json.loads(METADATA_PATH.read_text(encoding="utf-8"))
-    state.feature_store = get_feature_store(FEATURE_REPO)
+    state.feature_store = get_feature_store(FEATURE_REPO)  # config only; not used per request
+    cfg = state.feature_store.config
+    state.feast_project = cfg.project
+    state.feast_key_version = cfg.entity_key_serialization_version
+    # Shared pool, same host/port Feast itself would use (db 0). Connection
+    # string is "host:port[,opt=val...]" -- only host:port matter here.
+    host, _, port = cfg.online_store.connection_string.split(",")[0].partition(":")
+    state.redis = redis.Redis(
+        connection_pool=redis.ConnectionPool(host=host, port=int(port or 6379), db=0, max_connections=64)
+    )
     # A plain requests.Session, not httpx.AsyncClient -- measured directly
     # on this machine (see docs/serving.md's load test section): 200
     # concurrent Triton calls via httpx.AsyncClient/asyncio topped out at
@@ -238,6 +280,7 @@ async def lifespan(app: FastAPI):
     state.triton_session = requests.Session()
     yield
     state.triton_session.close()
+    state.redis.close()
 
 
 app = FastAPI(title="Fraud Detection Gateway", lifespan=lifespan)
@@ -325,25 +368,19 @@ async def predict(req: PredictRequest) -> PredictResponse:
     start = time.perf_counter()
     metadata = state.metadata
 
-    # get_online_features is a synchronous, blocking Redis call (Feast has
-    # no async API) -- run it in FastAPI's threadpool rather than awaiting
-    # it directly in the event loop, otherwise it serializes every
-    # concurrent request on a given worker for the duration of the Redis
-    # round-trip. Confirmed empirically: without this, a 50-user load test
-    # capped at ~79 req/s with p99 ~2.8s; with it, throughput and tail
-    # latency both recovered (see docs/serving.md's load test section).
+    # Direct Redis read instead of store.get_online_features(): Feast's client
+    # hit ~1s p99 at 50 threads (docs/serving.md). redis-py is still blocking
+    # sync I/O, so it stays in the threadpool (same Windows/Proactor reasoning
+    # as the Triton call).
     resp = await run_in_threadpool(
-        lambda: state.feature_store.get_online_features(
-            features=[f"account_transaction_features:{f}" for f in FEAST_FETCH_FEATURES],
-            entity_rows=[{"account_id": req.account_id}],
-        ).to_dict()
+        read_online_features, state.redis, state.feast_project, state.feast_key_version, req.account_id
     )
 
-    cold_start = resp["account_txn_seq_num"][0] is None
+    cold_start = resp["account_txn_seq_num"] is None
     if cold_start:
         engineered = cold_start_features(req.amount)
     else:
-        engineered = {f: resp[f][0] for f in FEAST_FETCH_FEATURES}
+        engineered = resp
 
     vector = build_feature_vector(req, engineered, metadata)
 

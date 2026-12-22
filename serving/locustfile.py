@@ -15,6 +15,7 @@ Run headless, e.g.:
 
 from __future__ import annotations
 
+import os
 import random
 import sys
 from pathlib import Path
@@ -31,6 +32,11 @@ from data_generation.generate_transactions import MERCHANT_CATEGORIES  # noqa: E
 ACCOUNTS_PATH = REPO_ROOT / "data" / "raw" / "accounts.parquet"
 _accounts_df = pd.read_parquet(ACCOUNTS_PATH, columns=["account_id"])
 ACCOUNT_IDS = _accounts_df["account_id"].tolist()
+# Optional: newline-separated account_ids to sample from instead (e.g. only
+# accounts actually present in Redis, when the online store is partially
+# materialized).
+if os.environ.get("LOCUST_ACCOUNT_IDS_FILE"):
+    ACCOUNT_IDS = Path(os.environ["LOCUST_ACCOUNT_IDS_FILE"]).read_text().split()
 
 
 class FraudScoringUser(HttpUser):
