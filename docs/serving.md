@@ -235,37 +235,38 @@ triggers for this data).
 
 **Equivalence check:** `serving/check_direct_read_equivalence.py --sample 3000`
 compares the direct read to `store.get_online_features()` for 3,000 random
-accounts plus 2 nonexistent ones: 3,002/3,002 identical (284 materialized
-accounts with all 12 values equal, 2,718 cold-start/missing both `None`).
-Only 4,685 accounts were present in Redis when this was run.
+accounts plus 2 nonexistent ones. Re-run on 2026-12-21 against the fully
+materialized store (50,000 accounts in Redis): 3,002/3,002 identical (3,000
+accounts with all 12 values equal, 2 missing both `None`). An earlier run
+on the 4,685-account store also passed (3,002/3,002, mostly cold-start).
 
 ### Load test after the fix
 
-Same command, gateway via `serving/run_server.py` (4 workers), 45s per
-run, 10s warmup first, Redis/Triton in Docker on this machine. "Before" is
-the previous `app.py` re-run in the same session on the same Redis state,
-so the pair is directly comparable; the first table above is the original
-Session 8 run (fully-materialized store). Failures: 0 everywhere except
-2/3,434 on the old 100-user run. Max latency is ~2.1-2.6s in every run
-(first-connection outliers; unchanged by the fix).
+Re-run 2026-12-21 with Redis fully materialized (50,000 accounts, all
+history features correct), so every sampled request takes the real hit path.
+Gateway via `serving/run_server.py` (4 workers), 10s warmup, then 45s per
+run, Locust headless, accounts sampled from all 50k, Redis/Triton in Docker
+on this machine. Raw CSVs: `docs/eda/load_test_direct_redis_u{5,50,100}_*.csv`.
+"Before" is the earlier Feast-client gateway on materialized accounts only
+(a 4,685-account store), from the previous session's A/B run.
 
-| Accounts sampled | Users | Before RPS | p50 | p95 | p99 | After RPS | p50 | p95 | p99 |
+| Users | Before RPS | p50 | p95 | p99 | After RPS | p50 | p95 | p99 | Failures |
 |---|---|---|---|---|---|---|---|---|---|
-| all 50k (~9% in Redis) | 5 | 65.7 | 64 | 120 | 190 | 93.6 | 50 | 57 | **64** |
-| all 50k (~9% in Redis) | 50 | 104.2 | 350 | 1,200 | 2,200 | 318.6 | 130 | 220 | **320** |
-| all 50k (~9% in Redis) | 100 | 78.9 | 1,200 | 2,500 | 3,000 | 305.0 | 260 | 510 | **770** |
-| materialized only | 5 | 32.5 | 140 | 220 | 280 | 34.3 | 53 | 67 | **79** |
-| materialized only | 50 | 37.2 | 1,200 | 2,400 | 2,900 | 205.2 | 190 | 370 | **650** |
-| materialized only | 100 | 41.0 | 2,000 | 3,900 | 5,500 | 264.1 | 310 | 530 | **820** |
+| 5 | 32.5 | 140 | 220 | 280 | 88.3 | 52 | 67 | **90** | 0 / 3,818 |
+| 50 | 37.2 | 1,200 | 2,400 | 2,900 | 358.8 | 120 | 180 | **300** | 0 / 15,541 |
+| 100 | 41.0 | 2,000 | 3,900 | 5,500 | 362.8 | 220 | 430 | **890** | 0 / 15,366 |
 
-(All latencies ms.) The "materialized only" rows (`LOCUST_ACCOUNT_IDS_FILE`
-in `serving/locustfile.py`) are the realistic hit path and the honest
-number: **p99 is 5-7x lower at 50-100 users but still misses the
-< 50ms @ 500 TPS target** (best case 64ms at 5 users; peak ~320 RPS).
+(All latencies ms; max latency 2.1-2.8s in every run, first-connection
+outliers.) **p99 still misses the < 50ms @ 500 TPS target**: best case 90ms
+at 5 users, and throughput plateaus at ~360 RPS, below the 500 TPS target.
+Compared with the old Feast client, p99 is 3x lower at 5 users and 10x / 6x
+lower at 50 / 100 users. An intermediate run on the 9%-populated store
+(p99 64 / 320 / 770ms) looked slightly better at 5 users only because ~91%
+of requests took the cheap cold-start path; that caveat no longer applies.
 Triton alone was p99 ~145ms at 50 threads in the component benchmark, so
-what remains is mostly Triton + the gateway on this Windows dev setup,
-not Feast. Not verified: Linux/containerized numbers, or whether
-Redis-only (no Triton) would meet the target.
+what remains is mostly Triton + the gateway on this Windows dev setup, not
+Feast. Not verified: Linux/containerized numbers, or whether Redis-only (no
+Triton) would meet the target.
 
 ## What I'd try with more time
 
@@ -333,8 +334,9 @@ docker compose up -d redis triton
 # or: .venv-serving/Scripts/python serving/run_server.py   (adds Prometheus multiprocess support)
 ```
 
-Raw Locust output for the runs in this doc: `docs/eda/load_test_stats.csv`
-(100 users) and `docs/eda/load_test_low_concurrency_stats.csv` (5 users).
+Raw Locust output: original run `docs/eda/load_test_stats.csv` (100 users) and
+`docs/eda/load_test_low_concurrency_stats.csv` (5 users); direct-Redis run
+`docs/eda/load_test_direct_redis_u*_stats.csv`.
 
 ## Environment notes
 

@@ -12,9 +12,9 @@ use or represent real financial data.
 
 **Status:** feature-complete. All components are built and verified against
 a live run of the stack. One known gap: serving latency still misses its
-p99 < 50ms target under load (see [Results](#results)), though reading
-Redis directly cut p99 from seconds to hundreds of milliseconds at 50-100
-users.
+p99 < 50ms target under load (see [Results](#results)): with the online
+store fully materialized, reading Redis directly gives p99 of 90ms / 300ms /
+890ms at 5 / 50 / 100 users, down from seconds.
 
 ## Architecture
 
@@ -153,22 +153,21 @@ FPR <= 2% defined in `PROJECT.md`.
 Locust load test, `serving/locustfile.py`. The gateway now reads each
 account's features straight from Redis (one `HMGET`, shared connection
 pool) instead of through Feast's client, which was the bottleneck under
-concurrency. Before/after, same machine and Redis state, 45s per run, all
-accounts sampled (zero failures except 2 in the old 100-user run):
+concurrency. Measured with all 50,000 accounts materialized in Redis, 45s
+per run, zero failures; "before" is the Feast-client gateway on materialized
+accounts:
 
 | Concurrent users | Before: RPS / p50 / p95 / p99 | After: RPS / p50 / p95 / p99 |
 |---|---|---|
-| 5 | 65.7 / 64ms / 120ms / 190ms | 93.6 / 50ms / 57ms / **64ms** |
-| 50 | 104.2 / 350ms / 1,200ms / 2,200ms | 318.6 / 130ms / 220ms / **320ms** |
-| 100 | 78.9 / 1,200ms / 2,500ms / 3,000ms | 305.0 / 260ms / 510ms / **770ms** |
+| 5 | 32.5 / 140ms / 220ms / 280ms | 88.3 / 52ms / 67ms / **90ms** |
+| 50 | 37.2 / 1,200ms / 2,400ms / 2,900ms | 358.8 / 120ms / 180ms / **300ms** |
+| 100 | 41.0 / 2,000ms / 3,900ms / 5,500ms | 362.8 / 220ms / 430ms / **890ms** |
 
-This still misses the p99 < 50ms @ 500 TPS target from `PROJECT.md`, by a
-much smaller margin than before. Caveat: the Redis used for this re-run
-held only 4,685 of the 50,000 accounts, so ~91% of sampled requests took
-the cheap cold-start path; a run restricted to materialized accounts is in
-[`docs/serving.md`](docs/serving.md) (p99 79ms / 650ms / 820ms). The
-original run (p99 240ms / 4.2s / 8.3s) is kept there too. Detail and the
-full investigation: [`docs/serving.md`](docs/serving.md).
+This still misses the p99 < 50ms @ 500 TPS target from `PROJECT.md`: p99 is
+90ms at best and throughput tops out near 360 RPS, though it is 3-10x better
+than before. The original run (p99 240ms / 4.2s / 8.3s), raw CSVs and the
+full investigation are in [`docs/serving.md`](docs/serving.md) and
+`docs/eda/`.
 
 ### Monitoring and drift detection
 
@@ -191,10 +190,10 @@ Detail: [`docs/monitoring.md`](docs/monitoring.md).
 
 1. ~~Fix a feature-engineering bug where history-dependent features were
    computed from only the current batch.~~ Done: the DAG now computes them
-   over each account's full history (see `docs/monitoring.md`). Features
-   materialized before the fix need a re-materialize.
+   over each account's full history (see `docs/monitoring.md`). The
+   online store has been re-materialized.
 2. Close the rest of the serving-latency gap. Reading Redis directly
-   (done) cut p99 to 64ms / 320ms / 770ms at 5 / 50 / 100 users; the
+   (done) cut p99 to 90ms / 300ms / 890ms at 5 / 50 / 100 users; the
    remaining time is gateway + Triton on this Windows dev machine. Next:
    re-measure on Linux and profile the gateway.
 3. ~~Retrain the LSTM at full scale.~~ Done locally (see above); a SageMaker
