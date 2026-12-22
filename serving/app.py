@@ -47,7 +47,9 @@ accepts fields that actually affect the score.
 
 from __future__ import annotations
 
+import json
 import os
+import struct
 import sys
 import time
 import uuid
@@ -56,13 +58,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import mmh3
 import numpy as np
 import redis
 import requests
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from feast.infra.key_encoding_utils import serialize_entity_key
-from feast.infra.online_stores.redis import _mmh3
 from feast.protos.feast.types.EntityKey_pb2 import EntityKey as EntityKeyProto
 from feast.protos.feast.types.Value_pb2 import Value as ValueProto
 from prometheus_client import (
@@ -165,7 +167,35 @@ FEATURE_VIEW = "account_transaction_features"
 # entity at key = serialize_entity_key(account_id) + project name, with one
 # field per feature = mmh3("<feature_view>:<feature>") and the value a
 # serialized Value protobuf. Field names are fixed, so hash them once.
-REDIS_HASH_FIELDS = [_mmh3(f"{FEATURE_VIEW}:{f}") for f in FEAST_FETCH_FEATURES]
+def _field_hash(key: str) -> bytes:
+    # Same as feast.infra.online_stores.helpers._mmh3 (private, so not imported):
+    # murmur3_32 unsigned, first 4 bytes little-endian. tests/test_direct_read.py
+    # asserts this still equals what Feast itself computes.
+    return struct.pack("<I", mmh3.hash(key, signed=False))
+
+
+REDIS_HASH_FIELDS = [_field_hash(f"{FEATURE_VIEW}:{f}") for f in FEAST_FETCH_FEATURES]
+
+_REDIS_OPTS = {"password", "username", "ssl", "db"}
+
+
+def redis_pool_kwargs(connection_string: str) -> dict[str, Any]:
+    """Parse Feast's "host:port[,opt=val...]" connection string. Options
+    outside _REDIS_OPTS raise instead of being silently dropped."""
+    host, _, port = connection_string.split(",")[0].partition(":")
+    kw: dict[str, Any] = {"host": host, "port": int(port or 6379)}
+    for part in connection_string.split(",")[1:]:
+        k, _, v = part.partition("=")
+        if k not in _REDIS_OPTS:
+            raise ValueError(f"unsupported option {k!r} in Feast redis connection_string; direct read supports {sorted(_REDIS_OPTS)}")
+        try:
+            v = json.loads(v)  # same coercion Feast applies: ssl=true -> True, db=0 -> 0
+        except json.JSONDecodeError:
+            pass
+        kw[k] = v
+    if kw.pop("ssl", False):
+        kw["connection_class"] = redis.SSLConnection
+    return kw
 
 
 def read_online_features(client: redis.Redis, project: str, key_version: int, account_id: str) -> dict[str, Any]:
@@ -180,7 +210,8 @@ def read_online_features(client: redis.Redis, project: str, key_version: int, ac
         if raw:
             v.ParseFromString(raw)
         kind = v.WhichOneof("val")
-        out[name] = None if kind is None else getattr(v, kind)
+        # null_val: Feast's to_dict() leaks the enum int 0 here; None is the correct value.
+        out[name] = None if kind in (None, "null_val") else getattr(v, kind)
     return out
 
 
@@ -256,18 +287,15 @@ async def lifespan(app: FastAPI):
             f"{METADATA_PATH} not found -- run training/fetch_production_model.py "
             "and training/export_to_onnx.py first (see docs/serving.md)."
         )
-    import json
-
     state.metadata = json.loads(METADATA_PATH.read_text(encoding="utf-8"))
     state.feature_store = get_feature_store(FEATURE_REPO)  # config only; not used per request
     cfg = state.feature_store.config
     state.feast_project = cfg.project
     state.feast_key_version = cfg.entity_key_serialization_version
-    # Shared pool, same host/port Feast itself would use (db 0). Connection
-    # string is "host:port[,opt=val...]" -- only host:port matter here.
-    host, _, port = cfg.online_store.connection_string.split(",")[0].partition(":")
+    if getattr(cfg.online_store, "redis_type", "redis") != "redis":
+        raise RuntimeError("direct Redis read supports standalone redis only (not cluster/sentinel)")
     state.redis = redis.Redis(
-        connection_pool=redis.ConnectionPool(host=host, port=int(port or 6379), db=0, max_connections=64)
+        connection_pool=redis.ConnectionPool(max_connections=64, **redis_pool_kwargs(cfg.online_store.connection_string))
     )
     # A plain requests.Session, not httpx.AsyncClient -- measured directly
     # on this machine (see docs/serving.md's load test section): 200
