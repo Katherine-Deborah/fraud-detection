@@ -34,6 +34,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 LAKE_DIR = PROJECT_ROOT / "data" / "lake"
 ACCOUNTS_PATH = PROJECT_ROOT / "data" / "raw" / "accounts.parquet"
+HISTORY_PATH = PROJECT_ROOT / "data" / "raw" / "transactions.parquet"
 PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
 FEATURE_REPO_PATH = PROJECT_ROOT / "feature_store" / "feature_repo"
 
@@ -108,17 +109,26 @@ def fraud_pipeline():
         computed here use city-centroid coordinates -- the same documented
         approximation OnlineFeatureEngine uses for the streaming path (see
         docs/feature_store.md's "Geo-feature tolerance" section)."""
-        from data_generation.generate_transactions import compute_engineered_features
+        from data_generation.generate_transactions import compute_features_with_history
         from feature_store.online_features import CITY_COORDS
 
-        df = pd.read_parquet(batch_path)
-        df["timestamp"] = pd.to_datetime(df["timestamp"])
-        coords = df["location"].map(lambda c: CITY_COORDS.get(c, (None, None)))
-        df["lat"] = coords.map(lambda t: t[0])
-        df["lon"] = coords.map(lambda t: t[1])
+        def with_coords(d):
+            d["timestamp"] = pd.to_datetime(d["timestamp"])
+            coords = d["location"].map(lambda c: CITY_COORDS.get(c, (None, None)))
+            d["lat"] = coords.map(lambda t: t[0])
+            d["lon"] = coords.map(lambda t: t[1])
+            return d
+
+        df = with_coords(pd.read_parquet(batch_path))
+        # Seed with the full historical dataset so history-dependent features
+        # (seq_num, cumulative distinct, is_new_*) reflect each account's real
+        # prior transactions, not just this batch. See docs/monitoring.md.
+        # ponytail: re-reads the whole raw parquet each run; swap for
+        # per-account state in Redis/Feast if history outgrows memory.
+        history = with_coords(pd.read_parquet(HISTORY_PATH, columns=REQUIRED_FIELDS))
 
         accounts = pd.read_parquet(ACCOUNTS_PATH)
-        features = compute_engineered_features(df, accounts)
+        features = compute_features_with_history(df, history, accounts)
         features = features.drop(columns=["lat", "lon"])
 
         out_path = PROCESSED_DIR / "features_latest.parquet"

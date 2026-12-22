@@ -155,51 +155,51 @@ happens to pull scikit-learn in transitively for its own internal drift
 methods, but that's incidental to evidently, not something this project's
 own code should rely on).
 
-### KNOWN ISSUE (pre-dates Session 9): `feature_engineering` computes history-dependent features from only the streamed batch, not each account's true history
+### RESOLVED: `feature_engineering` now computes history-dependent features over each account's real history
 
-The ~48% baseline drifted-column share described below is **not** a benign
-"narrow window vs. long window" statistical nuance -- that was this doc's
-first-draft explanation, and it understated a real, pre-existing
-correctness bug in Session 4's DAG that this session's drift-comparison
-work happened to surface and quantify for the first time.
+**Was:** `feature_engineering` ran `compute_engineered_features` on only the
+streamed lake batch, so six features (`account_txn_seq_num`,
+`cumulative_distinct_devices`, `cumulative_distinct_merchant_categories`,
+`is_new_device`, `is_new_merchant_category`, `is_first_txn`) made every
+account look brand new, and `materialize_to_feast` pushed those reset values
+into the online store. The 14/29 (48.3%) baseline drifted-column share
+below was mainly this bug, not benign window-size drift.
 
-`feature_engineering` (`dags/fraud_pipeline_dag.py`, built in Session 4)
-calls `compute_engineered_features(df, accounts)` on **only whatever has
-landed in the lake so far** -- a few thousand rows from streaming-replay
-testing across Sessions 2-4 and this session's drift demo -- not on each
-account's true, full transaction history from the original 5M-row
-dataset. Six of the 15 engineered features are history-dependent
-(`account_txn_seq_num`, `cumulative_distinct_devices`,
-`cumulative_distinct_merchant_categories`, `is_new_device`,
-`is_new_merchant_category`, `is_first_txn`), and computing them from an
-isolated small batch makes every account look brand-new, regardless of
-its real history:
+**Fix:** `compute_features_with_history` (`data_generation/generate_transactions.py`)
+concatenates the batch with `data/raw/transactions.parquet` (rows for the
+batch's accounts, up to the batch's last timestamp; batch wins on
+`transaction_id`, so replayed rows don't double count), runs the unchanged
+`compute_engineered_features` over the combined frame, and returns only the
+batch rows. The DAG calls it. Regression check: `python tests/test_history_features.py`.
+
+**Measured offline** (no Redis/Feast/Docker touched), on a 10,000-row batch
+sliced from the middle of the raw dataset, same slicing style as the
+isolated tests above:
 
 ```
-Real training data (data/processed/reference_features.parquet):
-    account_txn_seq_num mean=53.1, median=41, only 1.4% "first transaction"
-
-This DAG's batch output (data/processed/features_latest.parquet):
-    account_txn_seq_num mean=1.07, median=1,  93.7% "first transaction"
+                     seq_num mean / median   "first txn" share
+reference (training)      53.1 / 41               1.4%
+before (batch only)        1.16 / 1               86.7%
+after  (with history)     76.1 / 68                0.0%
 ```
 
-That gap -- not calendar effects, not category-mix noise -- is what
-mainly drives the 14/29 (48.3%) baseline drifted-column share described
-below. It also means **this bug has consequences beyond the drift
-report**: `materialize_to_feast` pushes these artificially-reset values
-straight into the live Feast/Redis online store on every DAG run,
-potentially overwriting whatever the correct real-time
-`OnlineFeatureEngine` (Session 3) had already computed for those same
-accounts. Session 4's docs describe this DAG as "a correctness backstop"
-for the online store; for these 6 columns, as currently written, it's the
-opposite.
+After the fix, `account_txn_seq_num`, `cumulative_distinct_devices` and
+`is_new_device` match the precomputed values in the raw dataset for 100% of
+the 10,000 rows. The "after" median (68) is above the reference's 41
+because a mid-dataset slice is later in each account's life than the
+reference's whole-period sample, which is expected.
 
-Confirmed with the user: leaving this as a documented known issue for a
-dedicated future session to fix properly (most likely by having
-`feature_engineering` read each account's prior state from the offline
-dataset or from Feast's own online store before recomputing, rather than
-computing from the batch in isolation), not patching it inside this
-session's scope.
+**Not changed by this fix:** the current `data/lake` contents (5,000 unique
+rows replayed from the *start* of the dataset) are genuinely each account's
+first transactions, so the lake-based batch still shows mean 1.07 / median 1
+/ 93.7% first-txn after the fix. That is correct, not a remaining bug.
+
+**Drift report not re-run:** `evidently` is not installed in any local venv
+(it lives in the Airflow image), so the new drifted-column share vs. the old
+14/29 was not measured. Re-run the DAG's `drift_report` to get it.
+
+**Online store:** features already materialized before this fix hold the reset
+values for these six columns; re-materialize after merge.
 
 ### The baseline drift number itself (still real, still useful for this demo)
 
