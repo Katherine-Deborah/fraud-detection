@@ -163,7 +163,8 @@ streamed lake batch, so six features (`account_txn_seq_num`,
 `is_new_device`, `is_new_merchant_category`, `is_first_txn`) made every
 account look brand new, and `materialize_to_feast` pushed those reset values
 into the online store. The 14/29 (48.3%) baseline drifted-column share
-below was mainly this bug, not benign window-size drift.
+below was attributed to this bug, but re-measuring after the fix shows it
+is unchanged for the lake batch (see the baseline section).
 
 **Fix:** `compute_features_with_history` (`data_generation/generate_transactions.py`)
 concatenates the batch with `data/raw/transactions.parquet` (rows for the
@@ -194,61 +195,65 @@ rows replayed from the *start* of the dataset) are genuinely each account's
 first transactions, so the lake-based batch still shows mean 1.07 / median 1
 / 93.7% first-txn after the fix. That is correct, not a remaining bug.
 
-**Drift report not re-run:** `evidently` is not installed in any local venv
-(it lives in the Airflow image), so the new drifted-column share vs. the old
-14/29 was not measured. Re-run the DAG's `drift_report` to get it.
+**Drift report re-run after the fix (2026-12-21, real Airflow runs):** see
+"Live-verified demo run" below. Baseline is still 14/29 (48.3%), for a
+different reason than before -- explained there.
 
-**Online store:** features already materialized before this fix hold the reset
-values for these six columns; re-materialize after merge.
+**Online store:** re-materialized with `feature_store/materialize.py` after
+the fix; all 50,000 accounts are in Redis and `check_consistency.py` passes.
 
-### The baseline drift number itself (still real, still useful for this demo)
+### The baseline drift number itself
 
-Comparing a narrow batch (whatever's landed in the lake, subject to the
-bug above) against a reference sampled from the entire training period
-lands at 14/29 columns "drifted" (48.3% share) even with *no* injected
-shift -- confirmed reproducible across isolated tests at
-n=2,000/5,000/10,000 rows sliced from different points in the raw dataset.
-The category one-hot columns are all near-zero drift score; the six
-history-dependent columns above account for most of the 14. This does
-mean the aggregate `DriftedColumnsCount` test (default 0.5 share
-threshold) starts out close to the line for reasons unrelated to genuine
-distribution shift -- worth fixing alongside the bug above, since a
-cleaner baseline would make the drift report more trustworthy as a signal,
-not just a demo. For *this* session's demo specifically, it had one
-practical upside: the injected `amount` shift had to and reliably did tip
-an already-nonzero, already-realistic baseline over the threshold, rather
-than moving off a suspiciously clean 0%.
+Re-measured after the fix: a 5,000-row lake batch against the training
+reference still lands at **14/29 columns drifted (48.3%)**, not flagged. The
+fix did not lower it, and that is correct, not a leftover bug: the lake
+replay is the first 5,000 transactions of the dataset, so for that batch the
+history features really are first-transaction values (seq_num median 1,
+93.7% first-txn, vs. the training reference's median 41 / 1.4%). Drifted
+columns (score above 0.1): the six history features
+(`account_txn_seq_num` 0.80, `cumulative_distinct_merchant_categories` 0.79,
+`is_new_device` 0.73, `is_first_txn` 0.73, `is_new_merchant_category` 0.67,
+`cumulative_distinct_devices` 0.29) plus eight window/time features
+(`txn_count_last_24h` 0.50, `time_since_last_txn_sec` 0.48,
+`avg_amount_last_5_txns` 0.38, `amount_to_avg_ratio` 0.29,
+`geo_distance_from_last_txn_km` 0.20, and `hour_of_day`, `day_of_week`,
+`is_weekend`, since the batch covers only about a day). The category one-hot
+columns, `amount`, `home_distance_km` and `txn_count_last_1h` stay near
+zero. So a narrow, early-in-life batch sits close to the 0.5 share
+threshold regardless of any injected shift; a mid-dataset batch would look
+different (the offline 10,000-row check above gives seq_num median 68). Not
+verified: the drift share for a mid-dataset replay through Kafka -- the
+producer has no start-offset option.
 
 ### Live-verified demo run
 
-1. **Baseline** (before injecting anything): ran the drift comparison
-   against the DAG's own `features_latest.parquet` as it stood before any
-   drift injection (2,000 rows from earlier session testing) -- **14/29
-   columns drifted, share 0.483, `drift_detected: False`**. Matches the
-   isolated-slice tests above exactly.
-2. **Injection**: `python producer/produce.py --limit 5000 --rate 1000
-   --amount-multiplier 5.0` replayed 5,000 transactions with `amount`
-   scaled 5x through the real Kafka topic; the consumer landed all 5,000
-   (0 malformed, 0 dead-lettered) into the lake, bringing it to 13,000
-   accumulated rows (`ingest_batch` re-reads and dedupes the *entire* lake
-   every run, per Session 4's design -- the drifted batch is diluted into
-   the full accumulated history, not compared in isolation).
-3. **Triggered `fraud_pipeline` manually** (`airflow dags trigger`) against
-   that 13,000-row lake. Real, live `drift_report` task output:
+Re-done 2026-12-21 after the fix, with a clean lake (the old 13,000-row lake
+held 5x amounts and was backed up, not reused), via local Kafka topics, the
+consumer, and manual `airflow dags trigger fraud_pipeline` runs:
+
+1. **Baseline**: `produce.py --limit 5000 --rate 1000` onto a fresh topic,
+   consumer landed 5,000 records (0 malformed). DAG run: all 5 tasks
+   succeeded. `drift_report` log line:
+   `No dataset drift detected (48.3% of columns drifted).` -- 14/29,
+   `amount` drift score 0.018. A second baseline run later gave the same.
+2. **Injection**: the same 5,000 rows replayed with `--amount-multiplier
+   5.0` onto a second fresh topic. They share `transaction_id`s with the
+   baseline rows, so the lake held 10,000 lines but `ingest_batch`'s
+   `keep="last"` dedup left 5,000 rows, all with 5x `amount` (the drifted
+   batch is the whole batch here, not diluted).
+3. **DAG run, all tasks succeeded.** Real `drift_report` output:
 
    ```
    DRIFT DETECTED: 15/29 columns drifted (51.7%) vs. the training reference
-   distribution. Report: monitoring/drift_reports/drift_20260805T072646.html
+   distribution.
    ```
 
-   The `amount` column's own drift score jumped from ~0.02 (baseline,
-   threshold 0.1) to ~1.8-1.9 in isolated pre-checks of the same
-   multiplier at multiple batch sizes -- an ~90x increase, the single
-   column that newly crossed its threshold and tipped the aggregate share
-   from 14/29 (0.483, pass) to 15/29 (0.517, fail). Full HTML report
-   committed as evidence is not checked into git (regenerated artifact,
-   gitignored) but reproducible via the steps above; the run's JSON
-   snapshot is embedded in the Airflow task log referenced above.
+   `amount` drift score 0.018 -> 1.719 (threshold 0.1), the one column that
+   newly crossed and tipped the share from 14/29 (0.483, pass) to 15/29
+   (0.517, fail). These counts are identical to the pre-fix demo (14/29 and
+   15/29), as expected: for a batch made of each account's first
+   transactions, the buggy and the correct history values coincide. HTML reports are gitignored (regenerated) under
+   `monitoring/drift_reports/`.
 
 ### Bugs found only by actually running this, not by reading the code
 
@@ -327,14 +332,7 @@ Session 8).
 
 ## What I'd try with more time
 
-- **Fix the known issue above**: give `feature_engineering` access to each
-  account's true prior state (offline dataset or Feast's own online store)
-  before recomputing the 6 history-dependent features, so
-  `materialize_to_feast` stops writing artificially-reset values into the
-  online store and the drift report's baseline reflects genuine
-  distribution shift rather than a batch-recomputation artifact. This is
-  the highest-priority item on this list -- it affects serving correctness,
-  not just the drift demo.
+- (Done: the history-feature fix above.)
 - A drift-injection mode that doesn't dilute into the full accumulated
   lake -- e.g. giving `ingest_batch` an incremental read mode -- so the
   demo compares a single batch in isolation rather than the batch mixed

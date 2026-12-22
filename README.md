@@ -176,11 +176,16 @@ Prometheus and Grafana track request rate, latency percentiles, and
 fraud-flag rate for the serving layer. Evidently runs a drift check in the
 Airflow DAG on a schedule.
 
-The drift check was verified live: a baseline batch showed 14/29 columns
-drifted (48.3%, not flagged). After replaying 5,000 transactions with
-`amount` scaled 5x through the real Kafka pipeline, the same check flagged
-15/29 columns (51.7%, `DRIFT DETECTED`). Detail:
-[`docs/monitoring.md`](docs/monitoring.md).
+The drift check was verified live, re-run after the history-feature fix
+(real Airflow runs, real Kafka replay): a baseline batch of 5,000
+transactions showed 14/29 columns drifted (48.3%, not flagged). After
+replaying the same 5,000 with `amount` scaled 5x through Kafka, the check
+flagged 15/29 columns (51.7%, `DRIFT DETECTED`); `amount`'s drift score went
+from 0.018 to 1.72. The baseline did not drop after the fix: the replayed
+batch is the dataset's first transactions, so the history features
+genuinely differ from the training reference. The demo is therefore still a
+near-threshold flip caused by one column, not a clean 0% to flagged jump.
+Detail: [`docs/monitoring.md`](docs/monitoring.md).
 
 ## Roadmap
 
