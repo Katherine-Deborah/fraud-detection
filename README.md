@@ -141,11 +141,13 @@ not a meaningful metric.
 | Random Forest (production) | 0.655 | **86.3%** | **9.2%** | 0.167 |
 | Isolation Forest (unsupervised) | 0.050 | 52.0% | 4.3% | 0.080 |
 | LSTM (sequence-based, full 50k accounts) | **0.675** | 86.0% | 9.1% | 0.164 |
+| LightGBM (gradient boosting) | 0.613 | 82.4% | 9.0% | 0.163 |
 
 Random Forest is in production. After retraining on all 50,000 accounts
 (locally, on GPU), the LSTM now has the highest AUC-PR (0.675) but slightly
 lower recall (86.0% vs 86.3%) and has not been through the shadow/canary
-gates, so it was not promoted. Neither model clears the 90% recall target at
+gates, so it was not promoted. LightGBM, tried because boosting often wins on tabular data, did not
+beat either (see `docs/model_comparison.md`). No model clears the 90% recall target at
 FPR <= 2% defined in `PROJECT.md`.
 
 ### Serving latency

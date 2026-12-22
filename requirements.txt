@@ -55,3 +55,6 @@ torch==2.5.1
 # and silently breaks feast (confirmed via pip's own resolver warning).
 # Same class of problem as Dockerfile.airflow in Session 4 -- isolate
 # instead of fighting the resolver.
+
+# lightgbm: used by training/train_lightgbm.py (gradient-boosted trees comparison).
+lightgbm==4.7.0

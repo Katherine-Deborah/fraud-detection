@@ -54,6 +54,21 @@ models on this labeled dataset.
 
 <!-- generated:end -->
 
+## LightGBM (added 2026-12-21)
+Hypothesis: gradient boosting often beats Random Forest on tabular data, so it
+might lift recall. Result on the same chronological split (run
+`training/train_lightgbm.py`): **AUC-PR 0.6125, recall 82.4% at FPR<=2%,
+precision 9.0%**, 56s, early-stopped at tree 64. That is below Random Forest
+(0.655 / 86.3%) and the full-scale LSTM (0.675 / 86.0%), so the hypothesis was
+not supported with default-ish settings and it was not promoted.
+One thing learned on the way: with the same "balanced" weight the other
+models use (`scale_pos_weight` ~505), boosting is unstable (train AUC-PR
+collapsed to 0.07; validation AUC-PR peaked at tree 3 of 300). Unweighted
+boosting reached ~0.61. Not done: hyperparameter search for LightGBM; one
+tree already reaches validation AUC-PR ~0.60, which hints the ceiling may be
+the features/synthetic fraud patterns, not the model family (unverified).
+LightGBM is not in `compare_models.py`'s table; numbers are from its MLflow run.
+
 ## Running training scripts
 
 Everything between the `generated` markers above is rewritten by
