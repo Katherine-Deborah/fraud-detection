@@ -11,9 +11,10 @@ This project uses a synthetic dataset built for demonstration. It does not
 use or represent real financial data.
 
 **Status:** feature-complete. All components are built and verified against
-a live run of the stack. One known gap: serving latency misses its p99
-target under load (see [Results](#results)); root cause is identified and
-the fix is scoped for a future update.
+a live run of the stack. One known gap: serving latency still misses its
+p99 < 50ms target under load (see [Results](#results)), though reading
+Redis directly cut p99 from seconds to hundreds of milliseconds at 50-100
+users.
 
 ## Architecture
 
@@ -149,20 +150,25 @@ is the LSTM at 88.1%.
 
 ### Serving latency
 
-Locust load test, `serving/locustfile.py`. Zero request failures at every
-concurrency level tested.
+Locust load test, `serving/locustfile.py`. The gateway now reads each
+account's features straight from Redis (one `HMGET`, shared connection
+pool) instead of through Feast's client, which was the bottleneck under
+concurrency. Before/after, same machine and Redis state, 45s per run, all
+accounts sampled (zero failures except 2 in the old 100-user run):
 
-| Concurrent users | RPS | p50 | p95 | p99 |
-|---|---|---|---|---|
-| 5 | 35.4 | 120ms | 170ms | 240ms |
-| 50 | 60.6 | 490ms | 2,700ms | 4,200ms |
-| 100 | 45.8 | 1,600ms | 5,400ms | 8,300ms |
+| Concurrent users | Before: RPS / p50 / p95 / p99 | After: RPS / p50 / p95 / p99 |
+|---|---|---|
+| 5 | 65.7 / 64ms / 120ms / 190ms | 93.6 / 50ms / 57ms / **64ms** |
+| 50 | 104.2 / 350ms / 1,200ms / 2,200ms | 318.6 / 130ms / 220ms / **320ms** |
+| 100 | 78.9 / 1,200ms / 2,500ms / 3,000ms | 305.0 / 260ms / 510ms / **770ms** |
 
-This misses the p99 < 50ms target from `PROJECT.md`. Component-level
-benchmarks isolated the cause: Triton inference itself is fast (p99
-145ms), the bottleneck is Feast's client under concurrent load (p99
-balloons to roughly 1000ms at 50 threads). Detail and the full
-investigation: [`docs/serving.md`](docs/serving.md).
+This still misses the p99 < 50ms @ 500 TPS target from `PROJECT.md`, by a
+much smaller margin than before. Caveat: the Redis used for this re-run
+held only 4,685 of the 50,000 accounts, so ~91% of sampled requests took
+the cheap cold-start path; a run restricted to materialized accounts is in
+[`docs/serving.md`](docs/serving.md) (p99 79ms / 650ms / 820ms). The
+original run (p99 240ms / 4.2s / 8.3s) is kept there too. Detail and the
+full investigation: [`docs/serving.md`](docs/serving.md).
 
 ### Monitoring and drift detection
 
@@ -182,8 +188,10 @@ drifted (48.3%, not flagged). After replaying 5,000 transactions with
    computed from only the current batch instead of each account's full
    history. This affects the online feature store's correctness, not just
    the drift baseline.
-2. Close the serving-latency gap by reading Redis directly on the hot
-   path instead of through Feast's client.
+2. Close the rest of the serving-latency gap. Reading Redis directly
+   (done) cut p99 to 64ms / 320ms / 770ms at 5 / 50 / 100 users; the
+   remaining time is gateway + Triton on this Windows dev machine. Next:
+   re-measure on Linux and profile the gateway.
 3. Retrain the LSTM at full scale via SageMaker.
 4. Hyperparameter search for Random Forest and the LSTM (currently fixed
    configs).

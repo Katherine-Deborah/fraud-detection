@@ -10,7 +10,7 @@ gateway pulls behavioral features from the Feast/Redis online store by
 
 ```
 client -> FastAPI gateway (serving/app.py, local process, port 8090)
-             |-- get_online_features(account_id) --> Feast -> Redis (online store, db 0)
+             |-- HMGET on Feast's Redis hash (direct, shared pool) --> Redis (online store, db 0)
              |-- build 29-column feature vector
              |-- POST /v2/models/fraud_rf/infer --> Triton (docker, port 8000)
              <-- fraud_score, is_fraud, threshold, ...
@@ -81,7 +81,9 @@ Session 9).
 
 ### Design decision: read-only against Feast
 
-`/predict` calls `store.get_online_features()` — **read-only**. It does
+`/predict` reads the Feast online store — **read-only**. (Originally via
+`store.get_online_features()`; now directly from Redis, see "Direct Redis
+read" below — same values, same read-only guarantee.) It does
 **not** call `feature_store.online_features.OnlineFeatureEngine.compute()`,
 which would recompute features against the incoming transaction and
 mutate the account's rolling Redis state as a side effect. This was
@@ -213,8 +215,61 @@ did **not** meaningfully improve the end-to-end `/predict` numbers in the
 table above, which is expected once finding 3 is understood: Feast's
 client, not the Triton call, is the dominant cost under concurrency.
 
+## Direct Redis read (fix for finding 3)
+
+`serving/app.py::read_online_features` bypasses Feast's client and does one
+`HMGET` per request. Feast's Redis layout (from `feast/infra/online_stores/redis.py`,
+confirmed against the live keys): one hash per account at key
+`serialize_entity_key(account_id, version 3) + b"fraud_detection"` (db 0, host
+port 6380); one hash field per feature, named `mmh3("account_transaction_features:<feature>")`
+(4 raw bytes); each value is a serialized Feast `Value` protobuf (`double_val`,
+`int64_val`, ...). The gateway precomputes the 12 field names at import,
+builds the key with Feast's own `serialize_entity_key`, parses each value
+with the same protobuf class, and maps an absent hash to `None` so the
+cold-start fallback is unchanged. It uses a shared `redis.ConnectionPool`
+(64 connections) created in `lifespan`, dispatched through
+`run_in_threadpool` (blocking redis-py, same Windows/Proactor reasoning as the
+Triton call; redis-py's asyncio client was not tried). Strictly read-only (`HMGET`
+only). Not replicated: Feast's feature-view TTL check (3650 days, never
+triggers for this data).
+
+**Equivalence check:** `serving/check_direct_read_equivalence.py --sample 3000`
+compares the direct read to `store.get_online_features()` for 3,000 random
+accounts plus 2 nonexistent ones: 3,002/3,002 identical (284 materialized
+accounts with all 12 values equal, 2,718 cold-start/missing both `None`).
+Only 4,685 accounts were present in Redis when this was run.
+
+### Load test after the fix
+
+Same command, gateway via `serving/run_server.py` (4 workers), 45s per
+run, 10s warmup first, Redis/Triton in Docker on this machine. "Before" is
+the previous `app.py` re-run in the same session on the same Redis state,
+so the pair is directly comparable; the first table above is the original
+Session 8 run (fully-materialized store). Failures: 0 everywhere except
+2/3,434 on the old 100-user run. Max latency is ~2.1-2.6s in every run
+(first-connection outliers; unchanged by the fix).
+
+| Accounts sampled | Users | Before RPS | p50 | p95 | p99 | After RPS | p50 | p95 | p99 |
+|---|---|---|---|---|---|---|---|---|---|
+| all 50k (~9% in Redis) | 5 | 65.7 | 64 | 120 | 190 | 93.6 | 50 | 57 | **64** |
+| all 50k (~9% in Redis) | 50 | 104.2 | 350 | 1,200 | 2,200 | 318.6 | 130 | 220 | **320** |
+| all 50k (~9% in Redis) | 100 | 78.9 | 1,200 | 2,500 | 3,000 | 305.0 | 260 | 510 | **770** |
+| materialized only | 5 | 32.5 | 140 | 220 | 280 | 34.3 | 53 | 67 | **79** |
+| materialized only | 50 | 37.2 | 1,200 | 2,400 | 2,900 | 205.2 | 190 | 370 | **650** |
+| materialized only | 100 | 41.0 | 2,000 | 3,900 | 5,500 | 264.1 | 310 | 530 | **820** |
+
+(All latencies ms.) The "materialized only" rows (`LOCUST_ACCOUNT_IDS_FILE`
+in `serving/locustfile.py`) are the realistic hit path and the honest
+number: **p99 is 5-7x lower at 50-100 users but still misses the
+< 50ms @ 500 TPS target** (best case 64ms at 5 users; peak ~320 RPS).
+Triton alone was p99 ~145ms at 50 threads in the component benchmark, so
+what remains is mostly Triton + the gateway on this Windows dev setup,
+not Feast. Not verified: Linux/containerized numbers, or whether
+Redis-only (no Triton) would meet the target.
+
 ## What I'd try with more time
 
+- (Done: the direct Redis read below. Original notes kept for context.)
 - Trace the Feast/Redis tail-latency growth further — likely candidates:
   the `RedisOnlineStore`'s connection-pool sizing (Feast doesn't expose a
   documented way to size it), or Python-level locking inside
