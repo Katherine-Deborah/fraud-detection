@@ -294,6 +294,23 @@ def compute_features_with_history(batch: pd.DataFrame, history: pd.DataFrame,
     return out[out["transaction_id"].isin(batch["transaction_id"])].reset_index(drop=True)
 
 
+def add_coords(d: pd.DataFrame, city_coords: dict) -> pd.DataFrame:
+    """Parse timestamp and add city-centroid lat/lon (vectorized dict lookup)."""
+    d["timestamp"] = pd.to_datetime(d["timestamp"])
+    d["lat"] = d["location"].map({c: v[0] for c, v in city_coords.items()})
+    d["lon"] = d["location"].map({c: v[1] for c, v in city_coords.items()})
+    return d
+
+
+def load_history(path, columns, accounts, max_ts, city_coords: dict) -> pd.DataFrame:
+    """Only the raw rows compute_features_with_history can use: the batch's
+    accounts, up to the batch's last timestamp. Filters at parquet read time
+    and before the coord lookup, so the other accounts are never materialized."""
+    h = pd.read_parquet(path, columns=columns, filters=[("account_id", "in", list(accounts))])
+    h["timestamp"] = pd.to_datetime(h["timestamp"])
+    return add_coords(h[h["timestamp"] <= max_ts].copy(), city_coords)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--n-rows", type=int, default=5_000_000)

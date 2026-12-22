@@ -109,23 +109,21 @@ def fraud_pipeline():
         computed here use city-centroid coordinates -- the same documented
         approximation OnlineFeatureEngine uses for the streaming path (see
         docs/feature_store.md's "Geo-feature tolerance" section)."""
-        from data_generation.generate_transactions import compute_features_with_history
+        from data_generation.generate_transactions import (
+            add_coords, compute_features_with_history, load_history)
         from feature_store.online_features import CITY_COORDS
 
-        def with_coords(d):
-            d["timestamp"] = pd.to_datetime(d["timestamp"])
-            coords = d["location"].map(lambda c: CITY_COORDS.get(c, (None, None)))
-            d["lat"] = coords.map(lambda t: t[0])
-            d["lon"] = coords.map(lambda t: t[1])
-            return d
-
-        df = with_coords(pd.read_parquet(batch_path))
-        # Seed with the full historical dataset so history-dependent features
-        # (seq_num, cumulative distinct, is_new_*) reflect each account's real
-        # prior transactions, not just this batch. See docs/monitoring.md.
-        # ponytail: re-reads the whole raw parquet each run; swap for
-        # per-account state in Redis/Feast if history outgrows memory.
-        history = with_coords(pd.read_parquet(HISTORY_PATH, columns=REQUIRED_FIELDS))
+        df = add_coords(pd.read_parquet(batch_path), CITY_COORDS)
+        # Seed with each batch account's prior transactions so history-dependent
+        # features (seq_num, cumulative distinct, is_new_*) reflect real history,
+        # not just this batch. See docs/monitoring.md.
+        # ponytail: loads only the batch's accounts (parquet filter pushdown), but
+        # still scans the file's row groups to find them and holds their full
+        # history in memory; swap for per-account state in Redis/Feast if a
+        # batch spans most accounts or history outgrows memory. Unmeasured
+        # inside the Airflow container.
+        history = load_history(HISTORY_PATH, REQUIRED_FIELDS, df["account_id"].unique(),
+                               df["timestamp"].max(), CITY_COORDS)
 
         accounts = pd.read_parquet(ACCOUNTS_PATH)
         features = compute_features_with_history(df, history, accounts)
