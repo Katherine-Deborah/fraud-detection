@@ -38,6 +38,10 @@ great_expectations==1.19.1
 # so no imbalanced-learn dependency is needed.
 scikit-learn==1.4.2
 mlflow==2.12.2
+# protobuf: mlflow 2.12.2 needs protobuf<5 (protobuf 6.x fails at import with
+# `cannot import name 'service' from 'google.protobuf'`). Pin explicitly so a
+# fresh venv doesn't pick up a newer one via torch/tensorboard/etc.
+protobuf>=4.25,<5
 # torch: pinned to the CUDA 12.1 build already installed locally (GTX 1650
 # Ti). On a machine without that GPU/CUDA setup, install the CPU wheel
 # instead: `pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu`
