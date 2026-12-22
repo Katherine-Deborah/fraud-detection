@@ -40,6 +40,7 @@ import mlflow
 import mlflow.pytorch
 import numpy as np
 import torch
+from sklearn.metrics import average_precision_score
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
@@ -162,6 +163,9 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--pos-weight-scale", type=float, default=1.0,
+                        help="multiplier on the balanced pos_weight (n_neg/n_pos); <1 softens it")
+    parser.add_argument("--run-name", default="lstm")
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -218,13 +222,13 @@ def main() -> None:
 
     n_pos = labels[train_idx].sum()
     n_neg = len(train_idx) - n_pos
-    pos_weight = torch.tensor([n_neg / max(n_pos, 1)], dtype=torch.float32, device=device)
+    pos_weight = torch.tensor([args.pos_weight_scale * n_neg / max(n_pos, 1)], dtype=torch.float32, device=device)
 
     model = FraudLSTM(len(FEATURE_COLUMNS), args.hidden_size, args.num_layers).to(device)
     criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
 
-    with mlflow.start_run(run_name="lstm"):
+    with mlflow.start_run(run_name=args.run_name):
         mlflow.log_params(
             {
                 "model_type": "LSTM",
@@ -237,6 +241,7 @@ def main() -> None:
                 "epochs": args.epochs,
                 "batch_size": args.batch_size,
                 "lr": args.lr,
+                "pos_weight_scale": args.pos_weight_scale,
                 "n_features": len(FEATURE_COLUMNS),
                 "train_rows": len(train_idx),
                 "val_rows": len(val_idx),
@@ -245,12 +250,23 @@ def main() -> None:
             }
         )
 
+        # Best epoch is chosen on VALIDATION AUC-PR only; the test split is
+        # scored once, after the best weights are restored.
         start = time.time()
+        best_val_ap, best_epoch, best_state = -1.0, 0, None
         for epoch in range(1, args.epochs + 1):
             epoch_start = time.time()
             train_loss = run_epoch(model, train_loader, criterion, optimizer, device)
+            val_ap = float(average_precision_score(labels[val_idx], score_loader(model, val_loader, device)))
             mlflow.log_metric("train_loss", train_loss, step=epoch)
-            print(f"  epoch {epoch}/{args.epochs}  loss={train_loss:.4f}  ({time.time() - epoch_start:.1f}s)")
+            mlflow.log_metric("val_auc_pr_by_epoch", val_ap, step=epoch)
+            if val_ap > best_val_ap:
+                best_val_ap, best_epoch = val_ap, epoch
+                best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            print(f"  epoch {epoch}/{args.epochs}  loss={train_loss:.4f}  val_auc_pr={val_ap:.4f}  ({time.time() - epoch_start:.1f}s)")
+        model.load_state_dict(best_state)
+        mlflow.log_metric("best_epoch", best_epoch)
+        print(f"  best epoch {best_epoch} (val_auc_pr={best_val_ap:.4f})")
         train_seconds = time.time() - start
         mlflow.log_metric("train_seconds", train_seconds)
 
