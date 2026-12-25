@@ -364,7 +364,15 @@ def build_feature_vector(req: PredictRequest, engineered: dict[str, float], meta
     return np.array(vector, dtype=np.float32)
 
 
+# Benchmark-only switch (docs/serving.md "Where the time goes"): with
+# TRITON_STUB=1 the gateway skips the Triton HTTP call and returns a constant
+# score, so a load test measures gateway + Redis alone. Never set in prod.
+TRITON_STUB = os.environ.get("TRITON_STUB") == "1"
+
+
 def _score_with_triton_sync(vector: np.ndarray, metadata: dict) -> float:
+    if TRITON_STUB:
+        return 0.01
     payload = {
         "inputs": [
             {

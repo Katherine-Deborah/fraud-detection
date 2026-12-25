@@ -338,6 +338,60 @@ Raw Locust output: original run `docs/eda/load_test_stats.csv` (100 users) and
 `docs/eda/load_test_low_concurrency_stats.csv` (5 users); direct-Redis run
 `docs/eda/load_test_direct_redis_u*_stats.csv`.
 
+## Where the time goes (2026-12-25 profile)
+
+Question: why does `/predict` miss p99 < 50ms @ 500 TPS even after the direct
+Redis read? Measured by removing one piece at a time (Windows host, 8 logical
+cores, everything on one machine; Locust closed loop, 45s per run, 127.0.0.1).
+Raw CSVs: `docs/eda/profile/`.
+
+| What is measured | 5 users p50 / p99 | 50 users p50 / p99 | 100 users p50 / p99 |
+|---|---|---|---|
+| `GET /health` (server + Locust floor) | 4 / 9ms | 27 / 80ms | 45 / 140ms |
+| `/predict`, Triton call stubbed out (gateway + Redis only), 700-800 RPS | 6 / 14ms | 46 / 120ms | 98 / 260ms |
+| `/predict`, full (gateway host process -> Triton in Docker) | 53 / 71ms | 120 / 250ms | 200 / 590ms |
+
+Findings, in order of confidence:
+
+1. **Closed-loop numbers at 50-100 users mostly measure queue depth.**
+   Users fire with no pause, so latency ~ users / throughput; even the trivial
+   `/health` shows 80ms p99 at 50 users. The spec ("sustained 500 TPS") is a
+   fixed-rate test, which these runs are not.
+2. **~45ms of the earlier numbers is the Windows host -> Docker Desktop
+   path, not the service.** Triton answers a single-row request in 0.7-1.9ms
+   when called from inside its own container (`docker exec ... curl`), and the
+   same ONNX model runs in 0.02ms in-process (onnxruntime). From the Windows
+   host, the same POST takes 44-48ms every time (a GET with no body takes
+   1.2ms). Cause not pinned down (Docker Desktop port forwarding on Windows);
+   changing Triton's thread settings, instance count, and batching did
+   nothing (tried, reverted).
+3. **With the gateway run as a container on the Docker network** (compose
+   service `fastapi-gateway`, Triton reached at `triton:8000`), the gateway's
+   own `latency_ms` (server-side, excludes the client's network path) was:
+
+| Concurrent callers | RPS | server-side p50 | p95 | p99 |
+|---|---|---|---|---|
+| 1 | 20 | 2.4ms | 3.1ms | 5.3ms |
+| 5 | 99 | 2.5ms | 7.4ms | 15.3ms |
+| 50 | 614 | 24ms | 58ms | 89ms |
+| 100 | 617 | 59ms | 117ms | 177ms |
+
+   (`serving/measure_server_latency.py`; Python client on the host, so
+   closed-loop and client-limited; requests used a single merchant category.)
+   Client-measured latency for the same runs was ~45ms higher at low load,
+   which is finding 2.
+4. Also found: the earlier ~2.1-2.6s max latencies and a 2.1s p99 at low rates
+   came from using `localhost` on Windows (new connections stall ~2s,
+   plausibly IPv6-then-IPv4 fallback; with `127.0.0.1` max latency fell to
+   0.6-1.2s). Likely inflated the committed tail numbers above.
+
+What this does and does not show: at low load the service itself is fast
+(p99 5-15ms server-side) and throughput exceeds 500 RPS. It does **not** show
+the target is met: p99 < 50ms at a *fixed* 500 RPS was not measured
+server-side, the 50-caller closed-loop p99 is 89ms, and everything shares one
+machine with the load generator. A fair test needs a fixed-rate generator on a
+separate host.
+
 ## Environment notes
 
 - `training/fetch_production_model.py` / `training/export_to_onnx.py` run
