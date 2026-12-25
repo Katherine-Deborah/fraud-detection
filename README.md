@@ -148,7 +148,9 @@ Random Forest is in production. After retraining on all 50,000 accounts
 lower recall (86.0% vs 86.3%) and has not been through the shadow/canary
 gates, so it was not promoted. LightGBM, tried because boosting often wins on tabular data, did not
 beat either (see `docs/model_comparison.md`). No model clears the 90% recall target at
-FPR <= 2% defined in `PROJECT.md`.
+FPR <= 2% defined in `PROJECT.md`. An error analysis (`docs/model_comparison.md`) shows why: the
+synthetic generator makes geo fraud indistinguishable from legitimate travel and the first
+transaction of each burst undetectable, so Random Forest needs 2.33% FPR for 90% recall.
 
 ### Serving latency
 

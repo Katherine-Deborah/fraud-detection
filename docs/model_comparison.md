@@ -54,6 +54,42 @@ models on this labeled dataset.
 
 <!-- generated:end -->
 
+## Why recall stops near 86-88% (error analysis, 2026-12-25)
+
+`training/error_analysis_by_pattern.py` scores the test split with the local
+Random Forest (reproduces the logged recall exactly, 86.28%, 1,545 test
+fraud rows) and labels each fraud row by the generator pattern that made it:
+
+| Pattern (from `inject_fraud`) | Test fraud rows | Recall at the FPR<=2% threshold |
+|---|---|---|
+| C: new device + high amount | 485 | 98.6% |
+| A: velocity burst (8 txns in 10 min) | 632 | 87.7% (txns 2-8 of a burst: ~99%; **txn 1: 3.8%**, 79 rows) |
+| B: geo-impossible, far city | 407 | 73.7% |
+| B: "far" city equals home city | 21 | 4.8% |
+
+What limits it, with the evidence:
+- **First transaction of a burst (79 rows, 5.1% of fraud):** nothing in its
+  own history marks it as fraud; only later transactions reveal the burst.
+  No model that scores each transaction on past data can catch it.
+- **Geo fraud looks exactly like legitimate travel by construction:** the
+  generator makes 3% of ALL legit transactions "travel" (random city, same
+  category/amount/device distribution, independent per transaction), and
+  geo fraud is built the same way. 2.88% of legit test rows are away from home.
+  Missed geo fraud is not closer to home (median 2,314km vs 1,752km for caught
+  rows), so a distance feature cannot separate them. Catching them all would
+  cost ~2.9% FPR, which is above the 2% budget.
+- **Consequence (measured on test scores):** Random Forest reaches 87.8%
+  recall at exactly 2% FPR, **90% at 2.33% FPR**, 94% at 2.94%, ~96% at 4%.
+  The ~96% ceiling matches the undetectable share (burst-first + same-city,
+  ~6.5% of fraud).
+
+So the 90% @ FPR<=2% target from PROJECT.md is, on this synthetic dataset,
+at or beyond what any per-transaction model can do; modelling changes (LSTM
+tuning, boosting, blending) can move recall by about a point, not four. The
+honest options are to report the target as unmet with this analysis, or to
+restate it as 90% at FPR<=2.5% (which RF meets). Caveat: this is one
+Random Forest on one split; the LSTM was not analysed the same way.
+
 ## LightGBM (added 2026-12-21)
 Hypothesis: gradient boosting often beats Random Forest on tabular data, so it
 might lift recall. Result on the same chronological split (run
